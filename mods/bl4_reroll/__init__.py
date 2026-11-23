@@ -74,6 +74,7 @@ __version_info__ = (0, 2, 0)
 FEATURE = "reroll"
 SERVICE = "reroll.apply"
 SYNC_LEVEL_SERVICE = "reroll.sync_level"
+SYNC_EQUIPPED_SERVICE = "reroll.sync_equipped"
 FIRMWARE_SERVICE = "reroll.firmware"
 TARGET_FIRMWARE_SERVICE = "reroll.firmware_target"
 
@@ -315,8 +316,8 @@ def plan_sync_level(handle: int, serial: str | None = None) -> Plan | None:
     """Raise this item's level to its owner's character level; never lower or reroll it."""
     slot = _slot(handle, serial)
     level = game.player_level()
-    if slot.item.level < 5 :
-        return Refused("不支持修改等级小于5的物品。")
+    if slot.item.level < 5:
+        raise Refused("不支持修改等级小于5的物品。")
     if level <= slot.item.level:
         return None
     cost = cost_legendary()
@@ -482,6 +483,97 @@ def sync_item_level(handle: int, serial: str) -> None:
             raise
     except (Refused, game.RerollError) as ex:
         tell(str(ex), error=True)
+
+
+
+def _sync_equipped_levels() -> dict[str, Any]:
+    """Run on the authority, using only the acting player's live equipped items."""
+    if not mod.is_enabled:
+        raise Refused("请先启用 BL4 Reroll。")
+    if (why := _blocked()) is not None:
+        raise Refused(why)
+    game.player_level()  # Refuse before collecting items if there is no active character.
+    # Replacements can reorder the backpack or change handles. Never iterate its live array
+    # while replacing entries, and never use the menu's cached inventory to choose targets.
+    slots = {slot.handle: slot for slot in game.items() if slot.equipped}
+    changed = skipped = spent = unequipped = 0
+    errors: list[str] = []
+    for original in slots.values():
+        try:
+            slot = game.find(original.handle)
+            if slot is None or not slot.equipped or slot.item.serial != original.item.serial:
+                skipped += 1
+                continue
+            if slot.item.level < 5 or slot.item.level >= game.player_level():
+                skipped += 1
+                continue
+            plan = plan_sync_level(slot.handle, slot.item.serial)
+            if plan is None:
+                skipped += 1
+                continue
+            outcome = apply(plan)
+        except (Refused, game.RerollError) as ex:
+            errors.append(str(ex))
+            continue
+        changed += 1
+        spent += outcome.cost
+        unequipped += int(outcome.equipped)
+    S.signature = None
+    left = game.balance()
+    if not slots:
+        message = "未找到本模组可识别的已装备物品，无需同步。"
+    else:
+        message = (f"已装备物品等级同步完成：成功 {changed} 件，跳过 {skipped} 件，"
+                   f"失败 {len(errors)} 件。本次共消耗 {spent} 镒矿，剩余 {left}。")
+    if unequipped:
+        message += f"有 {unequipped} 件装备已放回背包，请重新装备。"
+    if errors:
+        message += f"未同步原因：{errors[0]}"
+    result = {"ok": changed > 0 or not errors, "left": left, "changed": changed,
+              "skipped": skipped, "failed": len(errors), "cost": spent}
+    result["message" if result["ok"] else "error"] = message
+    return result
+
+
+def _serve_sync_equipped(req: Any) -> dict[str, Any]:
+    """Clients cannot provide handles, replacement serials, levels, or currency amounts."""
+    if not mod.is_enabled:
+        return {"ok": False, "error": "房主未启用 BL4 Reroll"}
+    with game.acting_for(req.pc):
+        try:
+            return _sync_equipped_levels()
+        except (Refused, game.RerollError) as ex:
+            return {"ok": False, "error": str(ex)}
+
+
+def sync_equipped_levels() -> None:
+    if not mod.is_enabled or S.sync_pending is not None or card.S.pending is not None:
+        return
+    token = object()
+    S.sync_pending = token
+
+    def completed(result: dict[str, Any]) -> None:
+        if S.sync_pending is token:
+            S.sync_pending = None
+            game.invalidate()
+            S.signature = None
+            _tell_result(result)
+
+    try:
+        if (why := _blocked()) is not None:
+            raise Refused(why)
+        if _host_rerolls():
+            # One authoritative batch, not parallel per-item requests. An older host without
+            # this service refuses safely, without falling back to another reroll operation.
+            coop.request(SYNC_EQUIPPED_SERVICE, {}, completed, timeout=30.0)
+        else:
+            completed(_sync_equipped_levels())
+    except (Refused, game.RerollError) as ex:
+        completed({"ok": False, "error": str(ex)})
+    except Exception:
+        if S.sync_pending is token:
+            S.sync_pending = None
+        raise
 
 
 def randomize_firmware(handle: int, serial: str) -> None:
@@ -713,6 +805,21 @@ def _balance_text(eridium: int) -> str:
     return f"当前拥有 {eridium} 镒矿"
 
 
+def _sync_equipped_button() -> ButtonOption:
+    return ButtonOption(
+        "sync_equipped_levels",
+        display_name=f"同步已装备物品等级（每件 {cost_legendary()} 镒矿）",
+        description=(
+            "将本模组可识别的已装备物品逐件同步至玩家当前等级，不处理背包内未装备的物品。"
+            "仅升级不低于 5 级且低于玩家等级的装备；同级、更高级或无法识别的物品跳过。"
+            "每成功升级一件，消耗与整件重掷相同的镒矿；未升级或替换失败不扣费。"
+            "不重新随机部件、固件、技能或词条。镒矿不足时，其余物品不升级；完成后显示汇总。"
+            "联机时由房主执行，费用以房主设置为准。若使用兼容替换方式，装备可能回到背包，需要重新装备。"
+        ),
+        on_press=lambda _: sync_equipped_levels(),
+    )
+
+
 def _build() -> list[BaseOption]:
     settings: list[BaseOption] = [reroll_key, pick_key, cost_all_option, cost_one_option, cost_legendary_option]
     S.balance_option = S.balance = None
@@ -729,7 +836,7 @@ def _build() -> list[BaseOption]:
         f"重掷全部词条需要 {cost_all()} 镒矿，替换单个词条需要 {cost_one()} 镒矿，整体重掷传奇或珠光装备需要 {cost_legendary()} 镒矿。也可将鼠标悬停在背包装备上，使用下方快捷键操作。",
     )
     S.balance_option, S.balance = info, eridium
-    options: list[BaseOption] = [info, *settings]
+    options: list[BaseOption] = [info, _sync_equipped_button(), *settings]
     if not slots:
         options.append(_info("背包中没有职业模组、强化装置、传奇或珠光装备"))
     options += [_item_page(slot) for slot in slots]
@@ -989,5 +1096,6 @@ if coop is not None:
     coop.feature(FEATURE, lambda: mod.is_enabled)
     coop.handle(SERVICE, _serve)
     coop.handle(SYNC_LEVEL_SERVICE, _serve)
+    coop.handle(SYNC_EQUIPPED_SERVICE, _serve_sync_equipped)
     coop.handle(FIRMWARE_SERVICE, _serve)
     coop.handle(TARGET_FIRMWARE_SERVICE, _serve)
