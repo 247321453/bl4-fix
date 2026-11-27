@@ -45,6 +45,9 @@ CARD_PAGE = "item_card/item_card.html"
 # must not also be in a pak, since a pak copy would win over the loose one. The link runs the
 # script (SCRIPT_URL).
 LOOSE_FILES = [("bl4direct/item_cards.css", "item_cards.css"), ("bl4direct/item_cards.js", "item_cards.js")]
+# Presentation dictionaries do not depend on loot data fingerprints.
+NAME_FILES = [f"{kind}_name_cn.json" for kind in ("boss", "item", "skill", "map", "firmware")]
+LOOSE_FILES.extend((f"bl4direct/item_cards/{asset}", asset) for asset in NAME_FILES)
 # Generated game data the cards read, published only while the game data it came from is unchanged:
 # (path, asset, key of its source fingerprints in vanilla.json)
 LOOSE_DATA = [

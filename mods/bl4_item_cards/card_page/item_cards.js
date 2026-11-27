@@ -110,6 +110,68 @@
         }
     }
 
+    // Editable English -> Chinese tables on disk; index by normalized English hash at load time.
+    var NAME_KINDS = ["boss", "item", "skill", "map", "firmware"];
+    var nameTables = Object.create(null);
+    var nameRevision = 0;
+
+    function normalizedName(value) {
+        return String(value || "").trim().toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ");
+    }
+
+    function nameHash(key) {
+        // FNV-1a over JS code units; shift/add keeps the multiply portable to ES5.
+        var hash = 2166136261;
+        for (var i = 0; i < key.length; i++) {
+            hash ^= key.charCodeAt(i);
+            hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+        }
+        return hash >>> 0;
+    }
+
+    function indexNames(names) {
+        var index = Object.create(null);
+        if (!names || typeof names !== "object" || Array.isArray(names)) return index;
+        Object.keys(names).forEach(function (english) {
+            var key = normalizedName(english);
+            var cn = names[english];
+            if (!key || typeof cn !== "string" || !cn.trim()) return;
+            var hash = nameHash(key);
+            var bucket = index[hash] || (index[hash] = Object.create(null));
+            // The English key disambiguates two different names with the same hash.
+            bucket[key] = cn;
+        });
+        return index;
+    }
+
+    function translatedName(kind, english) {
+        var table = nameTables[kind];
+        var key = english && normalizedName(english);
+        var bucket = table && key && table[nameHash(key)];
+        return (bucket && bucket[key]) || "";
+    }
+
+    function loadNameTables() {
+        var waiting = NAME_KINDS.length;
+        NAME_KINDS.forEach(function (kind) {
+            get(BASE + "item_cards/" + kind + "_name_cn.json", function (text) {
+                if (!current()) return;
+                if (text) {
+                    try {
+                        nameTables[kind] = indexNames(JSON.parse(text));
+                    } catch (err) {}  // missing or invalid dictionaries leave the native labels alone
+                }
+                if (--waiting !== 0) return;
+                // Cards (and especially inventory slots) may have rendered before the XHRs finished.
+                nameRevision = generation;
+                dropAliasIndex = null;
+                // refresh() reorders the tracked cards, so iterate over a snapshot.
+                ns.cards.slice().forEach(ns.refresh);
+                refreshSlots();
+            });
+        });
+    }
+
     function loadLive(done) {
         if (ns.live && Date.now() - ns.loadedAt < LIVE_MAX_AGE_MS) {
             done();
@@ -198,8 +260,9 @@
     }
 
     // Presentation only: raw names and DataModel fields remain unchanged for matching.
-    function displayName(info, fallback) {
-        return (info && info.cn_name) || fallback || (info && info.name) || "";
+    function displayName(kind, info, fallback) {
+        var english = info && info.name;
+        return translatedName(kind, english) || translatedName(kind, fallback) || fallback || english || "";
     }
 
     function skillRow(entry, info, cap) {
@@ -208,7 +271,7 @@
         var icon = element("div", "bl4d_cm_skill_icon");
         if (entry.image) icon.style.backgroundImage = "url(" + entry.image + ")";
         head.appendChild(icon);
-        head.appendChild(element("p", "bl4d_cm_skill_name", displayName(info, entry.ident)));
+        head.appendChild(element("p", "bl4d_cm_skill_name", displayName("skill", info, entry.ident)));
         var rank = rankText(info, points(entry));
         if (rank) head.appendChild(element("p", "bl4d_cm_skill_rank", rank));
         head.appendChild(element("p", "bl4d_cm_skill_points", entry.value));
@@ -446,22 +509,18 @@
         return icon;
     }
 
-    // The card name is localized. Keep the English data keys/IDs and source records intact;
-    // entry.cn_name adds Chinese aliases, including names with a prefix and no separating space.
+    // The game can give us a Chinese card name. Add the translation as a lookup alias without
+    // altering the English data keys/IDs or the source records.
     var dropAliasSource = null;
     var dropAliasIndex = null;
     var dropAliasSuffixes = [];
     var CJK_NAME = /[\u3400-\u9fff\uf900-\ufaff]/;
 
-    function normalizedDropName(value) {
-        return String(value || "").trim().toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ");
-    }
-
     function dropAliases() {
         if (dropAliasSource === ns.drops && dropAliasIndex) return dropAliasIndex;
         var index = Object.create(null);
         function add(name, entry) {
-            var alias = normalizedDropName(name);
+            var alias = normalizedName(name);
             if (!alias) return;
             var list = index[alias] || (index[alias] = []);
             // A named item may have several English aliases: don't duplicate its source rows.
@@ -470,12 +529,13 @@
         }
         for (var key in ns.drops) {
             if (!Object.prototype.hasOwnProperty.call(ns.drops, key) || !Array.isArray(ns.drops[key])) continue;
+            // The drops.json key is the English item name; it need not be repeated in each record.
+            var cn = translatedName("item", key);
             for (var i = 0; i < ns.drops[key].length; i++) {
                 var entry = ns.drops[key][i];
                 if (!entry || typeof entry.item !== "string") continue;
                 add(key, entry);
-                if (typeof entry.name === "string") add(entry.name, entry);
-                if (typeof entry.cn_name === "string") add(entry.cn_name, entry);
+                add(cn, entry);
             }
         }
         dropAliasSource = ns.drops;
@@ -489,7 +549,7 @@
     }
 
     function dropEntries(data) {
-        var name = normalizedDropName(data.name);
+        var name = normalizedName(data.name);
         if (!name || !ns.drops) return null;
         var index = dropAliases();
         var classMod = data.itemtype === "classmod";
@@ -537,9 +597,8 @@
 
     // Display labels only. Keep boss slugs, item matches and Encore machine/map IDs in English.
     function sourceName(source, field) {
-        var labels = source && source.cn_name;
-        var label = labels && typeof labels === "object" ? labels[field] : null;
-        return typeof label === "string" && label ? label : (source && source[field]) || "";
+        var english = source && source[field];
+        return translatedName(field === "boss" ? "boss" : "map", english) || english || "";
     }
 
     function sourceRows(source, uvh) {
@@ -879,7 +938,7 @@
         // item (the Kairosdex pushes its model until the card has bound it), and each refill made
         // new icons, which Gameface shows blank for a moment: the per kill and Big Encore icons
         // flickered a few times on every item (user report 2026-11-06)
-        var sig = JSON.stringify([entries, uvh, ns.hotkey && ns.hotkey.pinned]);
+        var sig = JSON.stringify([entries, uvh, ns.hotkey && ns.hotkey.pinned, nameRevision]);
         if (box.bl4dSig === sig) return;
         box.bl4dSig = sig;
         box.innerHTML = "";
@@ -990,7 +1049,7 @@
         }
         box.innerHTML = "";
         var counts = firmwareCounts(data);
-        var summary = displayName(info, data.firmware && data.firmware.loc_text) + " · 已装备 " + counts.now + " / " + FIRMWARE_TIERS;
+        var summary = displayName("firmware", info, data.firmware && data.firmware.loc_text) + " · 已装备 " + counts.now + " / " + FIRMWARE_TIERS;
         if (counts.after !== counts.now) summary += ARROW + counts.after + "（装备此物品后）";
         box.appendChild(element("p", "bl4d_fw_summary" + (counts.after > counts.now ? " bl4d_fw_gain" : counts.after < counts.now ? " bl4d_fw_lose" : ""), summary));
         for (var i = 0; i < info.tiers.length; i++) box.appendChild(tierRow(info.tiers[i], counts));
@@ -1208,12 +1267,15 @@
     function legendaryName(entry) {
         var words = String(entry.name || "").trim().split(/\s+/);
         if (!words[0]) return "";
-        if ((ns.settings || {}).full_names === true) return words.join(" ");
-        for (var i = 0; ns.drops && i < words.length; i++) {
+        var full = (ns.settings || {}).full_names === true;
+        var original = words.join(" ");
+        for (var i = 0; i < words.length; i++) {
             var name = words.slice(i).join(" ");
-            if (ns.drops[name.toLowerCase()]) return name;
+            var cn = translatedName("item", name);
+            if (cn) return full && i ? words.slice(0, i).join(" ") + " " + cn : cn;
+            if (ns.drops && ns.drops[normalizedName(name)]) return full ? original : name;
         }
-        return words.join(" ");  // a name drops.json doesn't know (another language, a new item)
+        return original;  // a name the data doesn't know (another language, a new item)
     }
 
     // Long names get a smaller size: limits = the most characters at the normal, small and tiny
@@ -1415,6 +1477,7 @@
     // Everything else waits for the game's card class: a page without item cards costs nothing
     // but this wait
     function start() {
+        loadNameTables();
         ns.hotkeyGeneration = generation;
         pollHotkey();
         ns.settingsGeneration = generation;

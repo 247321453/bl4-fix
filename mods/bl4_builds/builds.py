@@ -107,15 +107,29 @@ def _skill_names_data() -> dict[str, list[str | None]]:
     global _skill_names
     if _skill_names is None:
         _skill_names = {}
+        translations = {}
         try:
             raw = json.loads((resources.files(__package__) / "skill_names.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             try:
-                raw = json.loads((resources.files("bl4_item_cards") / "card_page" / "skills.json").read_text(encoding="utf-8"))
+                assets = resources.files("bl4_item_cards") / "card_page"
+                raw = json.loads((assets / "skills.json").read_text(encoding="utf-8"))
+                try:
+                    labels = json.loads((assets / "skill_name_cn.json").read_text(encoding="utf-8"))
+                    if isinstance(labels, dict):
+                        translations = labels
+                except (OSError, ValueError):
+                    pass  # older Item Cards builds have cn_name inline
             except Exception:  # noqa: BLE001 - names are optional; no gameplay depends on them
                 raw = {}
-        _skill_names = {graph: [(node or {}).get("cn_name") or (node or {}).get("name") for node in nodes]
-                        for graph, nodes in raw.items()}
+
+        def label(node: dict | None) -> str | None:
+            if not node:
+                return None
+            name = node.get("name")
+            return node.get("cn_name") or translations.get(name) or name
+
+        _skill_names = {graph: [label(node) for node in nodes] for graph, nodes in raw.items()}
     return _skill_names
 
 

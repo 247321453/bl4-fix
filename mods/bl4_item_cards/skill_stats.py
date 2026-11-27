@@ -223,7 +223,6 @@ def _render_node(node: dict, spent: int | None, bonus: int | None, evaluate: Any
         lines.append(_render(line, values, grade, node["max"] + EXTRA_RANKS + 1))
     return {
         "name": node["name"],
-        "cn_name": node.get("cn_name", ""),
         "max": node["max"],
         "spent": spent,
         "bonus": bonus,
@@ -242,7 +241,6 @@ def _render_one_firmware(firmware: dict, evaluate: Any) -> dict:
         tiers.append({"count": tier["count"], "lines": lines})
     return {
         "name": firmware["name"],
-        "cn_name": firmware.get("cn_name", ""),
         "tiers": tiers,
     }
 

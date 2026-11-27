@@ -256,7 +256,6 @@ def pin_machine(game_dir: Path, index: int, seq: int) -> None:
         "id": index,
         "boss": machine["boss"],
         "place": machine["place"],
-        "cn_name": machine.get("cn_name", {}),
         "elsewhere": bool(here) and here.lower() != machine["map"].lower(),
         "seq": seq,
     }
@@ -302,7 +301,7 @@ def _set_travel(game_dir: Path, machine: dict, index: int, state: str, seq: int)
     global _travel
     _travel = {
         "id": index, "boss": machine["boss"], "place": machine["place"],
-        "cn_name": machine.get("cn_name", {}), "state": state, "seq": seq,
+        "state": state, "seq": seq,
     }
     _write_status(game_dir)
 
